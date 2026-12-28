@@ -335,7 +335,7 @@ static bool png_decode(pax_buf_t *framebuffer, spng_ctx *ctx, pax_buf_type_t buf
 			buf_type = PAX_BUF_1_GREY;
 		} else if (bpp == 2) {
 			// For 2BPP, the only option is also greyscale.
-			buf_type = PAX_BUF_2_PAL;
+			buf_type = PAX_BUF_2_GREY;
 		} else if (bpp == 4) {
 			if ((ihdr.color_type & 4) || (ihdr.color_type & 2)) {
 				// With alpha and/or color.
@@ -368,6 +368,30 @@ static bool png_decode(pax_buf_t *framebuffer, spng_ctx *ctx, pax_buf_type_t buf
 			}
 		}
 		PAX_LOGW(TAG, "Changing buffer type to %08x", (int)buf_type);
+	} else if (do_alloc && is_palette) {
+		// This is a palleted image, make sure the palette indices fit in the output type.
+		#if PAX_VERSION_MAJOR >= 2
+		int bpp = pax_buf_type_info(buf_type).bpp;
+		#else
+		int bpp = PAX_GET_BPP(buf_type);
+		#endif
+		struct spng_plte *plte = malloc(sizeof(struct spng_plte));
+		if (!plte) {
+			PAX_LOGE(TAG, "Out of memory");
+			return false;
+		}
+		err = spng_get_plte(ctx, plte);
+		if (!err && bpp < 16 && plte->n_entries > (1u << bpp)) {
+			if (plte->n_entries <= 4) {
+				buf_type = PAX_BUF_2_PAL;
+			} else if (plte->n_entries <= 16) {
+				buf_type = PAX_BUF_4_PAL;
+			} else {
+				buf_type = PAX_BUF_8_PAL;
+			}
+			PAX_LOGW(TAG, "Changing buffer type to %08x", (int)buf_type);
+		}
+		free(plte);
 	}
 	
 	// Determine whether to allocate a buffer.
@@ -503,6 +527,8 @@ bool is_palette = PAX_IS_PALETTE(buf_type);
 	// Get the palette, if any.
 	bool has_palette = ihdr.color_type == 3;
 	bool has_trns    = has_palette;
+	// Whether to copy the palette indices as-is instead of mapping colors onto the buffer's palette.
+	bool keep_index  = has_palette && is_palette && (!(flags & CODEC_FLAG_EXISTING) || (flags & CODEC_FLAG_KEEP_PAL));
 	plte = malloc(sizeof(struct spng_plte));
 	trns = malloc(sizeof(struct spng_trns));
 	if (!plte || !trns) {
@@ -562,7 +588,7 @@ bool is_palette = PAX_IS_PALETTE(buf_type);
 			
 			// Decode color information.
 			pax_col_t color = 0;
-			if (has_palette && is_palette) {
+			if (keep_index) {
 				color = raw;
 			} else if (has_palette) {
 				if (raw >= plte->n_entries) raw = 0;
@@ -590,13 +616,21 @@ bool is_palette = PAX_IS_PALETTE(buf_type);
 			}
 			
 			// Output the pixel to the right spot.
-			if (!has_palette && is_palette) {
-				color = closest_palette_index(framebuffer, color, true);
-				pax_set_pixel(framebuffer, color, x_offset + x, y_offset + info.row_num);
-			} else if (flags & CODEC_FLAG_EXISTING && !(has_palette && is_palette)) {
-				pax_merge_pixel(framebuffer, color, x_offset + x, y_offset + info.row_num);
+			int px = x_offset + x;
+			int py = y_offset + info.row_num;
+			if (keep_index) {
+				pax_set_pixel(framebuffer, color, px, py);
+			} else if (is_palette) {
+				// Map the color onto the closest color in the buffer's palette.
+				if (!(color >> 24)) continue;
+				if ((color >> 24) != 255 && framebuffer->palette_size) {
+					color = pax_col_merge(pax_get_pixel(framebuffer, px, py), color);
+				}
+				pax_set_pixel(framebuffer, closest_palette_index(framebuffer, color, true), px, py);
+			} else if (flags & CODEC_FLAG_EXISTING) {
+				pax_merge_pixel(framebuffer, color, px, py);
 			} else {
-				pax_set_pixel(framebuffer, color, x_offset + x, y_offset + info.row_num);
+				pax_set_pixel(framebuffer, color, px, py);
 			}
 		}
 		
@@ -615,36 +649,6 @@ bool is_palette = PAX_IS_PALETTE(buf_type);
 		if (err) {
 			PAX_LOGE(TAG, "spng_get_plte 2");
 			goto error;
-		}
-		
-		// Re-map palette written from IDAT.
-		if (is_palette && (flags & CODEC_FLAG_EXISTING) && !(flags & CODEC_FLAG_KEEP_PAL)) {
-			// Search for closest fitting palette.
-			uint16_t *remap = malloc(sizeof(uint16_t) * plte->n_entries);
-			PAX_LOGD(TAG, "Remapping palette");
-			if (!remap) {
-				PAX_LOGE(TAG, "Out of memory");
-				goto error;
-			}
-			for (size_t x = 0; x < plte->n_entries; x++) {
-				pax_col_t argb = (plte->entries[x].red << 16) | (plte->entries[x].green << 8) | plte->entries->blue;
-				remap[x] = closest_palette_index(framebuffer, argb, true);
-				PAX_LOGD(TAG, "%"PRId16" -> %"PRId16, x, remap[x]);
-			}
-			
-			// Go over all written pixels and change the palette index.
-			for (int y = y_offset; y < height; y++) {
-				for (int x = x_offset; x < width; x++) {
-					uint32_t raw = pax_get_pixel(framebuffer, x, y);
-					if (raw > plte->n_entries) {
-						pax_set_pixel(framebuffer, x, y, 0);
-					} else {
-						pax_set_pixel(framebuffer, x, y, remap[raw]);
-					}
-				}
-			}
-			
-			free(remap);
 		}
 	}
 	
